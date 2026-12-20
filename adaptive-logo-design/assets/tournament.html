@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>로고 월드컵</title>
+<style>
+:root{color-scheme:light;--ink:#22252b;--muted:#737784;--line:#e3e4e7;--blue:#2f58b9;--paper:#f7f7f8;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--ink);background:var(--paper)}
+*{box-sizing:border-box}body{margin:0}main{max-width:1100px;margin:auto;padding:34px 22px 60px}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:15px;margin-bottom:22px}
+h1{font-size:clamp(1.4rem,3vw,2rem);letter-spacing:-.045em;margin:0}h2{font-size:1.25rem;margin:0 0 12px}.eyebrow{color:var(--muted);font-size:.88rem;margin:.3em 0}.toolbar{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
+button,.file-label{border:1px solid var(--line);background:white;color:var(--ink);border-radius:12px;padding:10px 14px;font:inherit;cursor:pointer;transition:background .1s,border-color .1s;text-align:center}.file-label{display:inline-block}button:hover,.file-label:hover{background:#eff3fc;border-color:#acbde5}button:focus-visible,.file-label:focus-within{outline:3px solid #8ba6ed;outline-offset:2px}button:disabled{opacity:.45;cursor:default}.progress{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:14px;color:var(--muted);font-size:.9rem}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:18px}.card{background:#fff;border:1px solid var(--line);border-radius:20px;overflow:hidden;box-shadow:0 6px 22px #14182a06}.card img{width:100%;aspect-ratio:1;object-fit:contain;display:block;background:white}.card-label{text-align:center;padding:12px;border-top:1px solid var(--line);color:var(--muted);font-size:.86rem}.voting{display:grid;grid-template-columns:1fr 1fr .8fr 1fr 1fr;gap:8px;margin:18px 0}.voting button{min-height:74px;font-weight:600;line-height:1.35}.voting small{display:block;color:var(--muted);font-size:.73rem;font-weight:400;margin-top:4px}.strong{border-color:#b2c4ec!important;background:#eef3ff!important;color:#234da9!important}.reject{color:#825052}.info{color:var(--muted);font-size:.86rem;margin:7px 0}.final{max-width:760px;margin:12px auto}.winner{width:min(100%,400px);margin:0 auto 22px}.choices{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:16px}.choices .selected{background:#e8efff;border-color:#5880d5;color:#244fab}textarea{width:100%;min-height:92px;border:1px solid var(--line);border-radius:12px;padding:12px;font:inherit;resize:vertical}.liked{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,140px));gap:9px;margin-bottom:22px}.liked img{width:100%;aspect-ratio:1;object-fit:contain;background:white;border:1px solid var(--line);border-radius:10px}.hidden,[hidden]{display:none!important}#message{min-height:1.4em;color:var(--blue);font-size:.9rem;margin-top:10px}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}@media(max-width:640px){main{padding:18px 12px 32px}header{flex-direction:column}.toolbar{justify-content:flex-start}.pair{gap:8px}.card{border-radius:12px}.voting{gap:4px}.voting button{padding:6px 2px;font-size:.82rem}.voting small{font-size:.63rem}.choices{grid-template-columns:1fr}}
+</style>
+</head>
+<body><main>
+<header><div><h1>로고 월드컵</h1><p class="eyebrow" id="project"></p></div><div class="toolbar">
+<button id="undo">한 단계 되돌리기</button><button id="export">평가 저장 (JSON)</button><label class="file-label">평가 불러오기<input id="import" class="sr-only" type="file" accept=".json,application/json"></label>
+</div></header>
+<div class="progress"><span id="status"></span><span id="count"></span></div>
+<section id="active"><div class="pair">
+<div class="card"><img id="left" alt="왼쪽 로고 시안"><div class="card-label">왼쪽</div></div>
+<div class="card"><img id="right" alt="오른쪽 로고 시안"><div class="card-label">오른쪽</div></div>
+</div><div class="voting" aria-label="선호도 선택">
+<button class="strong" data-vote="left_double">👍👍 왼쪽<small>꽤 마음에 듦</small></button>
+<button data-vote="left">👍 왼쪽<small>상대적으로 나음</small></button>
+<button class="reject" data-vote="reject_both">기권<small>둘 다 탈락</small></button>
+<button data-vote="right">오른쪽 👍<small>상대적으로 나음</small></button>
+<button class="strong" data-vote="right_double">오른쪽 👍👍<small>꽤 마음에 듦</small></button>
+</div><p class="info">두 로고의 형태와 표현을 비교하세요. 이중 따봉으로 표시한 시안은 나중에 탈락해도 기록에 남습니다.</p></section>
+<section id="final" class="final" hidden>
+<h2 id="final-title"></h2>
+<div id="winner-card" class="card winner"><img id="winner-image" alt="최종 생존 시안"></div>
+<p id="final-desc"></p>
+<div id="satisfaction" class="choices"><button data-sat="accept">그대로 사용하고 싶어요</button><button data-sat="revise">조금 수정하고 싶어요</button><button data-sat="explore">다른 시안을 더 보고 싶어요</button><button data-sat="reject">전반적으로 마음에 들지 않아요</button></div>
+<h2 id="liked-title">이중 따봉으로 표시한 시안</h2><div id="liked" class="liked"></div>
+<label for="notes">마음에 든 부분이나 수정하고 싶은 점 (선택, 되돌리기 후에는 초안으로 유지)</label><textarea id="notes" placeholder="예: 곡선은 좋지만 컬러를 조금 더 차분하게..."></textarea>
+<p class="info">평가 저장 (JSON)을 누른 뒤 파일을 에이전트에게 전달하면 다음 작업에 반영할 수 있습니다.</p>
+</section>
+<div id="message" role="status" aria-live="polite"></div>
+</main>
+<script id="data" type="application/json">__PAYLOAD_JSON__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const D=JSON.parse($("data").textContent), images=new Map(D.candidates.map(c=>[c.id,c.image]));
+const KEY="adaptive-logo:"+D.fingerprint, validChoices=new Set(["left","right","left_double","right_double","reject_both"]);
+const newVotes=()=>({schema:1,round_id:D.round_id,fingerprint:D.fingerprint,events:[],satisfaction:null,notes:""});
+let votes=newVotes();
+function replay(events){
+ let remaining=[...D.order], advancing=[], round=1, index=0, byes=[];
+ while(true){
+  if(remaining.length<2){
+   if(remaining.length){advancing.push(remaining[0]);byes.push({round,id:remaining[0]});}
+   if(advancing.length<2){
+    if(index!==events.length)throw Error("완료 이후의 평가가 포함되어 있습니다.");
+    return {done:true,round,winner:advancing[0]??null,pair:null,byes};
+   }
+   remaining=advancing;advancing=[];round++;
+  }
+  const [left,right]=remaining;
+  if(index===events.length)return {done:false,round,winner:null,pair:[left,right],byes};
+  const e=events[index++];
+  if(!e||e.round!==round||e.left!==left||e.right!==right||!validChoices.has(e.choice))throw Error("대진표와 평가 기록이 일치하지 않습니다.");
+  if(e.choice.startsWith("left"))advancing.push(left);
+  else if(e.choice.startsWith("right"))advancing.push(right);
+  remaining=remaining.slice(2);
+ }
+}
+function validated(x){
+ if(!x||x.schema!==1||x.round_id!==D.round_id||x.fingerprint!==D.fingerprint||!Array.isArray(x.events))throw Error("이 월드컵과 일치하는 평가 파일이 아닙니다.");
+ const s=replay(x.events), sat=x.satisfaction??null;
+ if(![null,"accept","revise","explore","reject"].includes(sat)||(!s.done&&sat)||(!s.winner&&["accept","revise"].includes(sat))||typeof(x.notes??"")!=="string")throw Error("최종 평가가 올바르지 않습니다.");
+ return {...newVotes(),events:x.events,satisfaction:sat,notes:x.notes??""};
+}
+function persist(){try{localStorage.setItem(KEY,JSON.stringify(votes));}catch(e){$("message").textContent="브라우저 자동 저장을 사용할 수 없습니다. JSON으로 저장해 주세요.";}}
+function likedIds(){return [...new Set(votes.events.filter(e=>e.choice.endsWith("_double")).map(e=>e.choice.startsWith("left")?e.left:e.right))];}
+function render(){
+ const s=replay(votes.events);
+ $("project").textContent=D.project+" · "+D.round_id;
+ $("status").textContent=s.done?"평가 완료":s.round+"라운드";
+ $("count").textContent=D.order.length+"개 시안 · "+votes.events.length+"회 비교";
+ $("undo").disabled=!votes.events.length;
+ $("active").hidden=s.done;$("final").hidden=!s.done;
+ if(!s.done){
+  $("left").src=images.get(s.pair[0]);$("right").src=images.get(s.pair[1]);return;
+ }
+ $("final-title").textContent=s.winner?"최종 선택 시안":"모든 시안이 탈락했어요";
+ $("winner-card").hidden=!s.winner;
+ if(s.winner)$("winner-image").src=images.get(s.winner);
+ $("final-desc").textContent=s.winner?"이 시안을 실제로 사용할 만큼 마음에 드나요?":"마음에 들지 않는 디자인을 골라낼 수 있었어요. 새로운 방향을 제안할 수 있습니다.";
+ document.querySelectorAll("[data-sat]").forEach(b=>{b.hidden=!s.winner&&["accept","revise"].includes(b.dataset.sat);b.classList.toggle("selected",b.dataset.sat===votes.satisfaction);b.setAttribute("aria-pressed",String(b.dataset.sat===votes.satisfaction));});
+ const liked=likedIds();$("liked-title").hidden=!liked.length;$("liked").replaceChildren();
+ liked.forEach(id=>{const img=document.createElement("img");img.src=images.get(id);img.alt="이중 따봉 시안";$("liked").append(img);});
+ $("notes").value=votes.notes;
+}
+document.querySelectorAll("[data-vote]").forEach(b=>b.addEventListener("click",()=>{
+ const s=replay(votes.events);if(s.done)return;
+ votes.events.push({round:s.round,left:s.pair[0],right:s.pair[1],choice:b.dataset.vote});
+ votes.satisfaction=null;$("message").textContent="";persist();render();
+}));
+document.querySelectorAll("[data-sat]").forEach(b=>b.addEventListener("click",()=>{votes.satisfaction=b.dataset.sat;persist();render();}));
+$("notes").addEventListener("input",()=>{votes.notes=$("notes").value;persist();});
+$("undo").addEventListener("click",()=>{if(!votes.events.length)return;votes.events.pop();votes.satisfaction=null;$("message").textContent="이전 비교로 돌아갔습니다. 작성한 메모는 초안으로 유지됩니다.";persist();render();});
+$("export").addEventListener("click",()=>{
+ const blob=new Blob([JSON.stringify(votes,null,2)],{type:"application/json"}),url=URL.createObjectURL(blob),a=document.createElement("a");
+ a.href=url;a.download="logo-votes-"+D.round_id.replace(/[^a-zA-Z0-9_-]/g,"_")+".json";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ $("message").textContent="평가 파일을 내보냈습니다. 에이전트에게 전달해 주세요.";
+});
+$("import").addEventListener("change",async()=>{
+ const file=$("import").files[0];if(!file)return;
+ try{votes=validated(JSON.parse(await file.text()));persist();render();$("message").textContent="저장된 평가를 불러왔습니다.";}catch(e){$("message").textContent=e.message;}finally{$("import").value="";}
+});
+try{const saved=localStorage.getItem(KEY);if(saved)votes=validated(JSON.parse(saved));}catch(e){$("message").textContent="저장된 평가를 불러올 수 없습니다. JSON으로 복원할 수 있습니다.";}
+render();
+</script></body></html>
