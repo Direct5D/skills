@@ -4,7 +4,9 @@
 Sends approved files or folders to the Windows Recycle Bin, or leaves them where they are.
 
 .DESCRIPTION
-DRAFT: not yet tested on Windows. Try it on disposable files first.
+Tested on Windows 10 with Windows PowerShell 5.1: recycling and restoring files and
+folders, items over the Recycle Bin limit, changed, unapproved and locked files.
+Synced (OneDrive) items and PowerShell 7 have not been tested on Windows yet.
 
 There are two modes. -CheckOnly inspects paths and changes nothing. -ListPath
 recycles the approved rows of a list, one item at a time. An item is recycled
@@ -235,21 +237,51 @@ namespace EverythingFileManager
         [return: MarshalAs(UnmanagedType.Bool)]
         static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FileIdInfo info, uint size);
 
-        // Volume serial number and 128-bit file ID, or null. Opens for attributes only.
-        public static string GetFileId(string path)
+        // Opens the item itself, not a link target, and does not read its data.
+        static SafeFileHandle OpenForAttributes(string path)
         {
             const uint FILE_READ_ATTRIBUTES = 0x80;
             const uint SHARE_ALL = 7;
             const uint OPEN_EXISTING = 3;
             const uint BACKUP_SEMANTICS_AND_REPARSE_POINT = 0x02200000;
+            return CreateFileW(path, FILE_READ_ATTRIBUTES, SHARE_ALL, IntPtr.Zero,
+                OPEN_EXISTING, BACKUP_SEMANTICS_AND_REPARSE_POINT, IntPtr.Zero);
+        }
+
+        // Volume serial number and 128-bit file ID, or null.
+        public static string GetFileId(string path)
+        {
             const int FILE_ID_INFO_CLASS = 18;
-            using (SafeFileHandle handle = CreateFileW(path, FILE_READ_ATTRIBUTES, SHARE_ALL, IntPtr.Zero,
-                OPEN_EXISTING, BACKUP_SEMANTICS_AND_REPARSE_POINT, IntPtr.Zero))
+            using (SafeFileHandle handle = OpenForAttributes(path))
             {
                 if (handle.IsInvalid) return null;
                 FileIdInfo info;
                 if (!GetFileInformationByHandleEx(handle, FILE_ID_INFO_CLASS, out info, (uint)Marshal.SizeOf(typeof(FileIdInfo)))) return null;
                 return info.Volume.ToString("x16") + ":" + BitConverter.ToString(info.Id).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct AttributeTagInfo
+        {
+            public uint Attributes;
+            public uint ReparseTag;
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetAttributeTagInfo(SafeFileHandle file, int infoClass, out AttributeTagInfo info, uint size);
+
+        // The reparse tag, 0 if there is none, or -1 if it cannot be read.
+        public static long GetReparseTag(string path)
+        {
+            const int FILE_ATTRIBUTE_TAG_INFO_CLASS = 9;
+            using (SafeFileHandle handle = OpenForAttributes(path))
+            {
+                if (handle.IsInvalid) return -1;
+                AttributeTagInfo info;
+                if (!GetAttributeTagInfo(handle, FILE_ATTRIBUTE_TAG_INFO_CLASS, out info, (uint)Marshal.SizeOf(typeof(AttributeTagInfo)))) return -1;
+                return info.ReparseTag;
             }
         }
 
@@ -373,8 +405,24 @@ function Test-SameOrInside([string]$Path, [string]$Folder) {
         $Path.StartsWith($folderPath + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
-# Size and latest write time of a file or a whole folder. Links are not followed.
-# Throws if anything is unreadable.
+# True for items whose data is not on this PC. Reading them would download them, and
+# deleting them may leave a copy only in the cloud service's own recycle bin.
+function Test-OnlineOnly([IO.FileSystemInfo]$Item) {
+    return ([int]$Item.Attributes -band 0x441000) -ne 0
+}
+
+# "none", "cloud" (kept in sync by OneDrive or a similar service), or "link" for
+# symbolic links, junctions and anything else that is not recognized.
+function Get-ReparseKind([IO.FileSystemInfo]$Item) {
+    if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return 'none' }
+    $tag = [EverythingFileManager.Recycler]::GetReparseTag($Item.FullName)
+    # IO_REPARSE_TAG_CLOUD and CLOUD_1 to CLOUD_F differ only in the 0xF000 digit.
+    if ($tag -ge 0 -and ($tag -band 0xFFFF0FFFL) -eq 0x9000001AL) { return 'cloud' }
+    return 'link'
+}
+
+# Size and latest write time of a file or a whole folder. Links are not followed,
+# but synced folders are. Throws if anything is unreadable or online-only.
 function Get-ItemState([IO.FileSystemInfo]$Item) {
     $Item.Refresh()
     [long]$size = 0
@@ -386,8 +434,9 @@ function Get-ItemState([IO.FileSystemInfo]$Item) {
         while ($pending.Count -gt 0) {
             foreach ($entry in $pending.Pop().GetFileSystemInfos()) {
                 if ($entry.LastWriteTimeUtc -gt $latest) { $latest = $entry.LastWriteTimeUtc }
-                if ($entry -is [IO.FileInfo]) { $size += $entry.Length }
-                elseif (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($entry) }
+                if ((Get-ReparseKind $entry) -eq 'link') { continue }
+                if (Test-OnlineOnly $entry) { throw 'contains_online_only_items' }
+                if ($entry -is [IO.FileInfo]) { $size += $entry.Length } else { $pending.Push($entry) }
             }
         }
     }
@@ -407,16 +456,10 @@ function Test-Protected([string]$Path, [string[]]$WholeTree, [string[]]$FolderOn
     return $false
 }
 
-# Online-only files would be downloaded just to be hashed.
-function Test-OnlineOnly([IO.FileInfo]$File) {
-    return ([int]$File.Attributes -band 0x441000) -ne 0
-}
-
 # Confirms that the kept copy is a different file and that both have the approved hash.
 function Test-KeptCopy([string]$Path, [string]$KeepPath, [string]$Sha256, [string]$FileId) {
     if (-not $Sha256) { return 'hash_missing' }
     if (-not [IO.File]::Exists($Path)) { return 'hash_needs_a_file' }
-    if (Test-OnlineOnly (New-Object IO.FileInfo $Path)) { return 'online_only_file' }
     if ($KeepPath) {
         if ([IO.Path]::GetFullPath($KeepPath) -ne $KeepPath) { return 'kept_copy_path_not_normalized' }
         if (-not [IO.File]::Exists($KeepPath)) { return 'kept_copy_missing' }
@@ -456,9 +499,14 @@ function Test-Target($Result, $Approved) {
     if ([IO.File]::Exists($path)) { $info = New-Object IO.FileInfo $path; $Result.type = 'file' }
     elseif ([IO.Directory]::Exists($path)) { $info = New-Object IO.DirectoryInfo $path; $Result.type = 'folder' }
     else { $Result.reason = 'not_found'; return }
-    if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) { $Result.reason = 'link_or_cloud_file'; return }
+    if ((Get-ReparseKind $info) -eq 'link') { $Result.reason = 'link'; return }
+    if (Test-OnlineOnly $info) { $Result.reason = 'online_only'; return }
 
-    try { $state = Get-ItemState $info } catch { $Result.reason = 'state_unreadable'; return }
+    try { $state = Get-ItemState $info } catch {
+        $Result.reason = 'state_unreadable'
+        if ($_.Exception.Message -eq 'contains_online_only_items') { $Result.reason = 'contains_online_only_items' }
+        return
+    }
     $Result.size = $state.size
     $Result.mtimeUtc = $state.mtimeUtc
     $Result.fileId = [EverythingFileManager.Recycler]::GetFileId($path)
@@ -547,7 +595,12 @@ function Invoke-Recycle($Result) {
     else {
         $Result.status = 'failed'
         $Result.reason = $outcome
-        if ($null -ne $native) { $Result.reason = '{0}:0x{1:X8}' -f $outcome, $native.HResult }
+        if ($null -ne $native) {
+            $code = '0x{0:X8}' -f $native.HResult
+            # COPYENGINE_E_SHARING_VIOLATION_SRC and ERROR_SHARING_VIOLATION
+            if ('0x80270027', '0x80070020' -contains $code) { $outcome = 'in_use' }
+            $Result.reason = "${outcome}:$code"
+        }
     }
 
     $logStatus = switch ($Result.status) { 'recycled' { 'completed' } 'unverified' { 'partial' } default { 'failed' } }
