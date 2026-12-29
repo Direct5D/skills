@@ -36,7 +36,17 @@
 ## 휴지통 예외와 별도 백업
 
 - 고정 GB 기준을 쓰지 않는다. 원본이 있는 각 볼륨의 현재 사용자 휴지통 설정과 관리 정책, 대상 크기, 저장소의 휴지통 지원 여부를 확인한다. 폴더는 하위 항목까지 고려한다. 휴지통의 최대 크기와 현재 남은 공간을 구분한다. 크기만으로 성공을 보장하지 않는다.
-- Windows Shell의 `IFileOperation`에 `FOFX_RECYCLEONDELETE`와 `FOF_WANTNUKEWARNING`을 지정해 휴지통으로 보낸다. 항목마다 `PreDeleteItem`의 `TSF_DELETE_RECYCLE_IF_POSSIBLE`을 확인하고 없으면 중단한다. `PostDeleteItem`이 휴지통 항목을 돌려준 경우만 완료로 본다. `FOF_NOCONFIRMATION`은 쓰지 않는다.
+- 휴지통 단계에는 [Send-ToRecycleBin.ps1](../scripts/Send-ToRecycleBin.ps1)을 사용한다. 볼륨 간 이동의 사전 점검에는 `-CheckOnly`를 붙인다. **아직 Windows에서 검증하지 않은 초안이므로** 해당 PC에서 처음 쓸 때는 동의를 받아 새로 만든 임시 파일로 휴지통 이동과 복원을 먼저 확인한다.
+
+  ~~~powershell
+  # $skillDir: 이 스킬 폴더, $plan: 목록 CSV, $hash: 승인받은 목록의 SHA-256, $log: operations.jsonl 경로
+  $recycle = Join-Path $skillDir 'scripts\Send-ToRecycleBin.ps1'
+  & $recycle -ListPath $plan -ListSha256 $hash -CheckOnly
+  & $recycle -ListPath $plan -ListSha256 $hash -OperationLog $log
+  ~~~
+
+  대상이 적으면 `-ListPath` 대신 `-LiteralPath`를 쓴다. 출력의 `held`는 건드리지 않은 항목, `failed`는 원래 위치에 남은 항목이다. `unverified`는 원본이 사라졌지만 휴지통 도착을 확인하지 못한 항목이므로 완료로 보고하지 않고 휴지통부터 확인한다. 전후 기록은 스크립트가 남기므로 중복 기록하지 않는다. 실행 정책에 막히면 정책을 임의로 바꾸거나 우회하지 말고 사용자에게 알린다.
+- 스크립트를 쓸 수 없어 직접 구현할 때는 Windows Shell의 `IFileOperation`에 `FOFX_RECYCLEONDELETE`와 `FOF_WANTNUKEWARNING`을 지정해 휴지통으로 보낸다. 항목마다 `PreDeleteItem`의 `TSF_DELETE_RECYCLE_IF_POSSIBLE`을 확인하고 없으면 중단한다. `PostDeleteItem`이 휴지통 항목을 돌려준 경우만 완료로 본다. `FOF_NOCONFIRMATION`은 쓰지 않는다.
 - `Remove-Item`과 .NET의 `FileSystem.DeleteFile`·`DeleteDirectory`는 쓰지 않는다. .NET 메서드는 `SendToRecycleBin`을 지정해도 비대화형 세션에서 바로 영구 삭제하고, `OnlyErrorDialogs`는 확인 창을 숨긴다. 비대화형 세션에서는 휴지통 작업을 보류한다.
 - 영구 삭제 경고를 숨기거나 자동 승인하지 않는다. 휴지통 우회 설정, 한도 초과, 미지원 경로, 보호 여부 미확인 또는 영구 삭제 경고 시 해당 작업을 취소한다. 휴지통 요청이 실패해도 일반 삭제 명령으로 재시도하지 않는다.
 - 예외만 모아 경로·크기·사유·보관 후보 경로·공간 영향을 알린다. 일반 삭제는 별도 보관, 건너뛰기, 영구 삭제를 구분해 제시하고, 볼륨 간 이동의 원본은 [전용 선택지](#볼륨-간-이동)를 쓴다. 영구 삭제에는 아래 확인 절차가 필수다. 미동의·무응답이면 원본은 그대로 두고 보류한다.

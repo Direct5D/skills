@@ -27,7 +27,7 @@ $everything-file-manager
 2. **설치 위치 선택** — 현재 에이전트의 설정과 설치 범위를 우선한다. 개인용 경로의 예는 [Codex](https://developers.openai.com/codex/skills/)의 `~/.agents/skills/`, [Claude Code](https://code.claude.com/docs/en/skills)의 `~/.claude/skills/`다. 다른 환경에서는 해당 에이전트의 스킬 탐색 경로를 확인한다.
 3. **폴더 설치** — 선택한 경로 바로 아래에 `everything-file-manager/SKILL.md`가 오도록 폴더 전체를 복사한다. 기존 설치가 있다면 로컬 수정 사항을 먼저 비교하고 보존한다. `agents/openai.yaml`은 선택적 UI 정보다. 환경에 맞게 경로나 호출법을 조정해도 [확인과 복구 절차](references/organize.md)는 유지한다.
 4. **읽기 전용 검증** — 스킬 인식 여부와 ES 연결을 따로 확인한다. Windows PowerShell에서 `es.exe -version`, `es.exe -get-everything-version`을 실행한 뒤 사용자가 허용한 폴더에서 알고 있는 파일 하나를 검색한다. 예를 들어 현재 작업 폴더가 검색 범위라면 `es.exe -path "$PWD" -n 3 README.md`를 사용한다. 결과가 비면 [검색 절차](references/search.md)를 참고해 인덱스 범위와 연결 상태를 점검한다.
-5. **결과 보고** — 설치 위치, 조정한 내용, 검색 성공 여부를 구분해 알린다. Windows에 접근할 수 없거나 ES가 없으면 실행 검증을 보류했다고 밝힌다. 버전별 기능은 [Everything 1.5 활용법](references/v15.md)을 참고한다.
+5. **결과 보고** — 설치 위치, 조정한 내용, 검색 성공 여부를 구분해 알린다. Windows에 접근할 수 없거나 ES가 없으면 실행 검증을 보류했다고 밝힌다. 버전별 기능은 [Everything 1.5 활용법](references/v15.md)을 참고한다. [휴지통 스크립트](scripts/Send-ToRecycleBin.ps1)는 Windows 검증 전 초안이므로 확인하지 못한 기능에 포함해 알린다.
 
 ## 무엇을 할 수 있나요?
 
