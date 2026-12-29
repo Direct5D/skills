@@ -19,17 +19,18 @@ $es = (Get-Command es.exe -CommandType Application -ErrorAction Stop).Source
 
 ~~~powershell
 $root = 'D:\업무 자료'
-$base = @('-timeout','3000','-path',$root,'/a-d')
+$skip = @('!\$RECYCLE.BIN\','!\EverythingFileManager\')
+$base = @('-timeout','3000','-path',$root,'/a-d') + $skip
 $filters = @('ext:pdf;docx;hwpx','dm:30days','<계약|견적|proposal>')
 & $es @base -get-result-count @filters
 & $es @base -get-total-size @filters
 & $es @base -n 20 -sort date-modified-descending -full-path -size -dm -json -cp 65001 @filters
 ~~~
 
-`-path`는 하위 트리, `-parent`는 직계 자식, `/ad`는 폴더, `/a-d`는 파일이다. 폴더 검색에 위 파일 전용 배열을 재사용하지 않는다. 옵션은 설치 버전 도움말에서 확인한다. JSON을 제공하지 않으면 CSV 또는 경로 줄 단위 출력을 사용한다. PowerShell에서 UTF-8 디코딩과 한글 경로를 먼저 검증한다. JSON 필드와 날짜 표현을 샘플로 확인하고 정리 직전에는 `Get-Item -LiteralPath`로 재조회한다.
+`-path`는 하위 트리, `-parent`는 직계 자식, `/ad`는 폴더, `/a-d`는 파일이다. 폴더 검색에 위 파일 전용 배열을 재사용하지 않는다. `$skip`은 휴지통과 이 스킬의 기록·백업을 제외하며 모든 일반 검색에 넣는다. 결과 경로에 `\$RECYCLE.BIN\`이 남아 있지 않은지도 확인한다. 사용자가 휴지통이나 복구 자료를 조회할 때만 뺀다. 옵션은 설치 버전 도움말에서 확인한다. JSON을 제공하지 않으면 CSV 또는 경로 줄 단위 출력을 사용한다. PowerShell에서 UTF-8 디코딩과 한글 경로를 먼저 검증한다. JSON 필드와 날짜 표현을 샘플로 확인하고 정리 직전에는 `Get-Item -LiteralPath`로 재조회한다.
 
 ~~~powershell
-& $es -path $root /ad 'empty:' -n 20
+& $es -path $root /ad @skip 'empty:' -n 20
 & $es @base 'size:>500mb' -sort size-descending -size -n 20
 & $es @base 'dm:7days' -sort date-modified-descending -dm -n 20
 & $es @base 'dc:today' -n 20
