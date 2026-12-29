@@ -1,58 +1,70 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Sends files or folders to the Windows Recycle Bin, or leaves them where they are.
+Sends approved files or folders to the Windows Recycle Bin, or leaves them where they are.
 
 .DESCRIPTION
 DRAFT: not yet tested on Windows. Try it on disposable files first.
 
-Each item is handled on its own. An item is recycled only when every check
-passes, and it counts as recycled only when the Shell returns its new location
-in the Recycle Bin. There is no fallback to permanent deletion.
+There are two modes. -CheckOnly inspects paths and changes nothing. -ListPath
+recycles the approved rows of a list, one item at a time. An item is recycled
+only when every check passes, and it counts as recycled only when the Shell
+returns its new location in the Recycle Bin. There is no fallback to permanent
+deletion.
 
-Status values: ready (CheckOnly), recycled, held (not touched), failed (still in
-place), unverified (gone, but not confirmed in the Recycle Bin; the run stops).
+Status values:
+  ready       passed the checks; the Shell can still refuse it later
+  recycled    confirmed in the Recycle Bin
+  held        not touched
+  failed      still in place
+  unverified  gone, but not confirmed in the Recycle Bin; the run stops
 
 Exit codes: 0 all ready or recycled, 1 error or failed/unverified items,
 2 some items held.
 
+.PARAMETER LiteralPath
+Paths to inspect. Only valid with -CheckOnly.
+
 .PARAMETER ListPath
-UTF-8 CSV with a "source" column. Optional columns: id, phase, size, mtimeUtc.
-Rows whose phase is set to anything but "recycle" are ignored. If size or
-mtimeUtc is given, a mismatch holds the item.
+UTF-8 CSV of approved items. Only rows with phase "recycle" and status
+"approved" are processed. These need id, source, size, mtimeUtc and fileId, as
+written by -CheckOnly -ReportPath. When another copy justifies the removal (a
+duplicate, or the source of a move to another volume), keepPath and sha256 are
+needed too, and both files must still have that hash.
 
 .PARAMETER ListSha256
-Expected SHA-256 of the list. The run stops if the list has changed.
+SHA-256 of the approved list. The run stops if the list has changed.
 
 .PARAMETER OperationLog
-operations.jsonl to append to. Required unless CheckOnly is used.
+operations.jsonl to append to. Its folder is protected from the run.
 
 .PARAMETER ReportPath
 Optional CSV with one row per item. An existing file is never overwritten.
 
-.PARAMETER CheckOnly
-Runs the checks and changes nothing. Use it before copying across volumes.
+.EXAMPLE
+& .\Send-ToRecycleBin.ps1 -CheckOnly -LiteralPath 'D:\a.txt','D:\b.txt' -ReportPath $plan
 
 .EXAMPLE
-& .\Send-ToRecycleBin.ps1 -LiteralPath 'D:\a.txt','D:\b.txt' -CheckOnly
-
-.EXAMPLE
-& .\Send-ToRecycleBin.ps1 -ListPath $plan -ListSha256 $hash -OperationLog $log
+& .\Send-ToRecycleBin.ps1 -ListPath $approved -ListSha256 $hash -OperationLog $log
 #>
-[CmdletBinding(DefaultParameterSetName = 'Path')]
+[CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
-    [Parameter(Mandatory = $true, ParameterSetName = 'Path')]
+    [Parameter(ParameterSetName = 'Check')]
+    [switch]$CheckOnly,
+
+    [Parameter(Mandatory = $true, ParameterSetName = 'Check')]
     [string[]]$LiteralPath,
 
-    [Parameter(Mandatory = $true, ParameterSetName = 'List')]
+    [Parameter(ParameterSetName = 'Run')]
     [string]$ListPath,
 
-    [Parameter(ParameterSetName = 'List')]
+    [Parameter(ParameterSetName = 'Run')]
     [string]$ListSha256,
 
+    [Parameter(ParameterSetName = 'Run')]
     [string]$OperationLog,
-    [string]$ReportPath,
-    [switch]$CheckOnly
+
+    [string]$ReportPath
 )
 
 Set-StrictMode -Version 2.0
@@ -62,6 +74,7 @@ $source = @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace EverythingFileManager
 {
@@ -207,6 +220,39 @@ namespace EverythingFileManager
         [return: MarshalAs(UnmanagedType.Bool)]
         static extern bool GetDiskFreeSpaceExW(string root, out ulong available, out ulong total, out ulong free);
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct FileIdInfo
+        {
+            public ulong Volume;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public byte[] Id;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FileIdInfo info, uint size);
+
+        // Volume serial number and 128-bit file ID, or null. Opens for attributes only.
+        public static string GetFileId(string path)
+        {
+            const uint FILE_READ_ATTRIBUTES = 0x80;
+            const uint SHARE_ALL = 7;
+            const uint OPEN_EXISTING = 3;
+            const uint BACKUP_SEMANTICS_AND_REPARSE_POINT = 0x02200000;
+            const int FILE_ID_INFO_CLASS = 18;
+            using (SafeFileHandle handle = CreateFileW(path, FILE_READ_ATTRIBUTES, SHARE_ALL, IntPtr.Zero,
+                OPEN_EXISTING, BACKUP_SEMANTICS_AND_REPARSE_POINT, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) return null;
+                FileIdInfo info;
+                if (!GetFileInformationByHandleEx(handle, FILE_ID_INFO_CLASS, out info, (uint)Marshal.SizeOf(typeof(FileIdInfo)))) return null;
+                return info.Volume.ToString("x16") + ":" + BitConverter.ToString(info.Id).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
         public static string GetVolumeRoot(string path)
         {
             StringBuilder buffer = new StringBuilder(1024);
@@ -327,29 +373,76 @@ function Test-SameOrInside([string]$Path, [string]$Folder) {
         $Path.StartsWith($folderPath + '\', [StringComparison]::OrdinalIgnoreCase)
 }
 
-# Adds up a folder without following links. Throws if anything is unreadable.
-function Get-FolderSize([IO.DirectoryInfo]$Folder) {
-    [long]$total = 0
-    $pending = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
-    $pending.Push($Folder)
-    while ($pending.Count -gt 0) {
-        foreach ($entry in $pending.Pop().GetFileSystemInfos()) {
-            if ($entry -is [IO.FileInfo]) { $total += $entry.Length }
-            elseif (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($entry) }
+# Size and latest write time of a file or a whole folder. Links are not followed.
+# Throws if anything is unreadable.
+function Get-ItemState([IO.FileSystemInfo]$Item) {
+    $Item.Refresh()
+    [long]$size = 0
+    $latest = $Item.LastWriteTimeUtc
+    if ($Item -is [IO.FileInfo]) { $size = $Item.Length }
+    else {
+        $pending = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+        $pending.Push($Item)
+        while ($pending.Count -gt 0) {
+            foreach ($entry in $pending.Pop().GetFileSystemInfos()) {
+                if ($entry.LastWriteTimeUtc -gt $latest) { $latest = $entry.LastWriteTimeUtc }
+                if ($entry -is [IO.FileInfo]) { $size += $entry.Length }
+                elseif (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($entry) }
+            }
         }
     }
-    return $total
+    return [pscustomobject]@{ size = $size; mtimeUtc = $latest.ToString('o') }
+}
+
+# WholeTree folders are protected with everything inside them. FolderOnly
+# folders are protected themselves, but their contents may be recycled.
+# In both cases a parent of a protected folder is refused as well.
+function Test-Protected([string]$Path, [string[]]$WholeTree, [string[]]$FolderOnly) {
+    foreach ($folder in $WholeTree) {
+        if ($folder -and ((Test-SameOrInside $Path $folder) -or (Test-SameOrInside $folder $Path))) { return $true }
+    }
+    foreach ($folder in $FolderOnly) {
+        if ($folder -and (Test-SameOrInside $folder $Path)) { return $true }
+    }
+    return $false
+}
+
+# Online-only files would be downloaded just to be hashed.
+function Test-OnlineOnly([IO.FileInfo]$File) {
+    return ([int]$File.Attributes -band 0x441000) -ne 0
+}
+
+# Confirms that the kept copy is a different file and that both have the approved hash.
+function Test-KeptCopy([string]$Path, [string]$KeepPath, [string]$Sha256, [string]$FileId) {
+    if (-not $Sha256) { return 'hash_missing' }
+    if (-not [IO.File]::Exists($Path)) { return 'hash_needs_a_file' }
+    if (Test-OnlineOnly (New-Object IO.FileInfo $Path)) { return 'online_only_file' }
+    if ($KeepPath) {
+        if ([IO.Path]::GetFullPath($KeepPath) -ne $KeepPath) { return 'kept_copy_path_not_normalized' }
+        if (-not [IO.File]::Exists($KeepPath)) { return 'kept_copy_missing' }
+        if (Test-OnlineOnly (New-Object IO.FileInfo $KeepPath)) { return 'kept_copy_online_only' }
+        $keepId = [EverythingFileManager.Recycler]::GetFileId($KeepPath)
+        if (-not $keepId) { return 'kept_copy_id_unreadable' }
+        if ($keepId -eq $FileId) { return 'same_file_as_kept_copy' }
+    }
+    try {
+        if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) { return 'content_changed' }
+        if ($KeepPath -and (Get-FileHash -LiteralPath $KeepPath -Algorithm SHA256).Hash -ne $Sha256) { return 'kept_copy_differs' }
+    } catch { return 'hash_unreadable' }
+    return ''
 }
 
 function New-TargetResult([string]$Id, [string]$Path) {
     return [pscustomobject]@{
         id = $Id; source = $Path; type = $null; size = $null; mtimeUtc = $null
+        fileId = $null; keepPath = $null; sha256 = $null
         status = 'held'; reason = $null; recycledPath = $null
     }
 }
 
 # Fills in the result and sets status to "ready" only if every check passes.
-function Test-Target($Result, [string]$ExpectedSize, [string]$ExpectedTime) {
+# $Approved is the approved row, or $null when only checking.
+function Test-Target($Result, $Approved) {
     $path = $Result.source
     if ($path -notmatch '^[A-Za-z]:\\') { $Result.reason = 'not_a_local_absolute_path'; return }
     try { $full = [IO.Path]::GetFullPath($path) } catch { $Result.reason = 'invalid_path'; return }
@@ -358,38 +451,24 @@ function Test-Target($Result, [string]$ExpectedSize, [string]$ExpectedTime) {
     if ($path.Length -le 2) { $Result.reason = 'drive_root'; return }
     if ($path -match '\\\$RECYCLE\.BIN(\\|$)') { $Result.reason = 'already_in_recycle_bin'; return }
 
-    $windows = [Environment]::GetFolderPath('Windows')
-    if (Test-SameOrInside $path $windows) { $Result.reason = 'protected_location'; return }
-    $protected = @(
-        $windows
-        [Environment]::GetFolderPath('ProgramFiles')
-        [Environment]::GetFolderPath('ProgramFilesX86')
-        [Environment]::GetFolderPath('UserProfile')
-        (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'EverythingFileManager')
-    )
-    foreach ($folder in $protected) {
-        if ($folder -and (Test-SameOrInside $folder $path)) { $Result.reason = 'protected_location'; return }
-    }
+    if (Test-Protected $path $protectedTrees $protectedFolders) { $Result.reason = 'protected_location'; return }
 
     if ([IO.File]::Exists($path)) { $info = New-Object IO.FileInfo $path; $Result.type = 'file' }
     elseif ([IO.Directory]::Exists($path)) { $info = New-Object IO.DirectoryInfo $path; $Result.type = 'folder' }
     else { $Result.reason = 'not_found'; return }
     if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) { $Result.reason = 'link_or_cloud_file'; return }
 
-    try {
-        if ($Result.type -eq 'file') { $Result.size = [long]$info.Length }
-        else { $Result.size = Get-FolderSize $info }
-    } catch { $Result.reason = 'size_unreadable'; return }
-    $Result.mtimeUtc = $info.LastWriteTimeUtc.ToString('o')
+    try { $state = Get-ItemState $info } catch { $Result.reason = 'state_unreadable'; return }
+    $Result.size = $state.size
+    $Result.mtimeUtc = $state.mtimeUtc
+    $Result.fileId = [EverythingFileManager.Recycler]::GetFileId($path)
+    if (-not $Result.fileId) { $Result.reason = 'file_id_unreadable'; return }
 
-    if ($ExpectedSize -and $ExpectedSize -ne [string]$Result.size) { $Result.reason = 'size_changed'; return }
-    if ($ExpectedTime) {
-        $expected = [DateTimeOffset]::MinValue
-        $parsed = [DateTimeOffset]::TryParse($ExpectedTime, [Globalization.CultureInfo]::InvariantCulture,
-            [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$expected)
-        if (-not $parsed) { $Result.reason = 'expected_time_unreadable'; return }
-        if ([Math]::Abs(($expected.UtcDateTime - $info.LastWriteTimeUtc).TotalSeconds) -ge 1) {
-            $Result.reason = 'time_changed'; return
+    if ($null -ne $Approved) {
+        foreach ($name in 'size', 'mtimeUtc', 'fileId') {
+            $expected = Get-RowValue $Approved $name
+            if (-not $expected) { $Result.reason = "approved_${name}_missing"; return }
+            if ($expected -ne [string]$Result.$name) { $Result.reason = "${name}_changed"; return }
         }
     }
 
@@ -420,18 +499,29 @@ function Test-Target($Result, [string]$ExpectedSize, [string]$ExpectedTime) {
     if ($null -eq $limit -or $userLimit -lt $limit) { $limit = $userLimit }
     if ($Result.size -ge $limit) { $Result.reason = 'exceeds_recycle_bin_limit'; return }
 
+    # Hashing can take a while, so it comes last and the item is compared once more.
+    if ($Result.keepPath -or $Result.sha256) {
+        $problem = Test-KeptCopy $path $Result.keepPath $Result.sha256 $Result.fileId
+        if ($problem) { $Result.reason = $problem; return }
+        try { $state = Get-ItemState $info } catch { $Result.reason = 'state_unreadable'; return }
+        if ($state.size -ne $Result.size -or $state.mtimeUtc -ne $Result.mtimeUtc) { $Result.reason = 'changed_during_check'; return }
+    }
+
     $Result.status = 'ready'
 }
 
 # Appends one line and flushes it to disk before returning.
-function Write-OperationLog($Result, [string]$StepId, [string]$Status, [string]$Reason) {
+function Write-OperationLog($Result, [string]$StepId, [string]$Status, [string]$Reason, $RecycledId) {
     $after = $null
-    if ($Status -ne 'planned') { $after = [ordered]@{ recycledPath = $Result.recycledPath } }
+    if ($Status -ne 'planned') { $after = [ordered]@{ recycledPath = $Result.recycledPath; fileId = $RecycledId } }
     $entry = [ordered]@{
         id = $Result.id; stepId = $StepId; phase = 'recycle'
         timeUtc = [DateTime]::UtcNow.ToString('o'); action = 'recycle'
         source = $Result.source; destination = $Result.recycledPath; backup = $null
-        before = [ordered]@{ type = $Result.type; size = $Result.size; mtimeUtc = $Result.mtimeUtc }
+        before = [ordered]@{
+            type = $Result.type; size = $Result.size; mtimeUtc = $Result.mtimeUtc
+            fileId = $Result.fileId; sha256 = $Result.sha256; keepPath = $Result.keepPath
+        }
         after = $after; status = $Status; reason = $(if ($Reason) { $Reason } else { $null })
     }
     $line = ($entry | ConvertTo-Json -Compress -Depth 5) + [Environment]::NewLine
@@ -442,7 +532,7 @@ function Write-OperationLog($Result, [string]$StepId, [string]$Status, [string]$
 
 function Invoke-Recycle($Result) {
     $stepId = [guid]::NewGuid().ToString()
-    Write-OperationLog $Result $stepId 'planned' ''
+    Write-OperationLog $Result $stepId 'planned' '' $null
     $native = $null
     try {
         $native = [EverythingFileManager.Recycler]::Recycle($Result.source)
@@ -461,12 +551,21 @@ function Invoke-Recycle($Result) {
     }
 
     $logStatus = switch ($Result.status) { 'recycled' { 'completed' } 'unverified' { 'partial' } default { 'failed' } }
-    Write-OperationLog $Result $stepId $logStatus $Result.reason
+    $recycledId = $null
+    if ($Result.recycledPath) {
+        try { $recycledId = [EverythingFileManager.Recycler]::GetFileId($Result.recycledPath) } catch { $recycledId = $null }
+    }
+    Write-OperationLog $Result $stepId $logStatus $Result.reason $recycledId
+}
+
+# Checked here rather than with Mandatory, which would stop and wait for input.
+if ($PSCmdlet.ParameterSetName -eq 'Check' -and -not $CheckOnly) { throw 'LiteralPath works only with CheckOnly. To recycle, pass an approved list.' }
+if (-not $CheckOnly -and (-not $ListPath -or -not $ListSha256 -or -not $OperationLog)) {
+    throw 'ListPath, ListSha256 and OperationLog are all required.'
 }
 
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'This script runs on Windows only.' }
 if (-not $CheckOnly) {
-    if (-not $OperationLog) { throw 'OperationLog is required unless CheckOnly is used.' }
     $OperationLog = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OperationLog)
     if (-not [IO.Directory]::Exists([IO.Path]::GetDirectoryName($OperationLog))) { throw 'The OperationLog folder does not exist.' }
     # Without a desktop nobody can answer a permanent-deletion warning.
@@ -480,25 +579,56 @@ if ($ReportPath) {
     if ([IO.File]::Exists($ReportPath)) { throw 'ReportPath already exists.' }
 }
 
+$skillData = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'EverythingFileManager'
+$protectedTrees = @(
+    [Environment]::GetFolderPath('Windows')
+    [Environment]::GetFolderPath('ProgramFiles')
+    [Environment]::GetFolderPath('ProgramFilesX86')
+    $env:ProgramW6432
+    [Environment]::GetFolderPath('CommonApplicationData')
+)
+$protectedFolders = @(
+    [Environment]::GetFolderPath('UserProfile')
+    (Join-Path $skillData 'Recovery')
+    (Join-Path $skillData 'Plans')
+)
+
 $targets = @()
 $ignored = 0
-if ($PSCmdlet.ParameterSetName -eq 'List') {
-    if ($ListSha256 -and (Get-FileHash -LiteralPath $ListPath -Algorithm SHA256).Hash -ne $ListSha256) {
-        throw 'The list has changed since it was approved.'
-    }
-    foreach ($row in @(Import-Csv -LiteralPath $ListPath -Encoding UTF8)) {
-        $phase = Get-RowValue $row 'phase'
-        if ($phase -and $phase -ne 'recycle') { $ignored++; continue }
-        $id = Get-RowValue $row 'id'
-        if (-not $id) { $id = [guid]::NewGuid().ToString() }
-        $targets += [pscustomobject]@{
-            result = New-TargetResult $id (Get-RowValue $row 'source')
-            size = Get-RowValue $row 'size'; time = Get-RowValue $row 'mtimeUtc'
-        }
+if ($CheckOnly) {
+    foreach ($path in $LiteralPath) {
+        $targets += [pscustomobject]@{ result = New-TargetResult ([guid]::NewGuid().ToString()) $path; approved = $null }
     }
 } else {
-    foreach ($path in $LiteralPath) {
-        $targets += [pscustomobject]@{ result = New-TargetResult ([guid]::NewGuid().ToString()) $path; size = ''; time = '' }
+    $ListPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ListPath)
+    # The current operation's records and the list itself must survive the run.
+    $protectedTrees += [IO.Path]::GetDirectoryName($OperationLog)
+    $protectedFolders += $ListPath
+    if ((Get-FileHash -LiteralPath $ListPath -Algorithm SHA256).Hash -ne $ListSha256) {
+        throw 'The list has changed since it was approved.'
+    }
+    $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $sources = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($row in @(Import-Csv -LiteralPath $ListPath -Encoding UTF8)) {
+        if ((Get-RowValue $row 'phase') -ne 'recycle' -or (Get-RowValue $row 'status') -ne 'approved') { $ignored++; continue }
+        $id = Get-RowValue $row 'id'
+        $path = Get-RowValue $row 'source'
+        if (-not $id -or -not $path) { throw 'Every approved row needs an id and a source.' }
+        if (-not $ids.Add($id) -or -not $sources.Add($path.TrimEnd('\'))) { throw "Duplicate id or source in the list: $id" }
+        $result = New-TargetResult $id $path
+        $keep = Get-RowValue $row 'keepPath'
+        $hash = Get-RowValue $row 'sha256'
+        if ($keep) { $result.keepPath = $keep }
+        if ($hash) { $result.sha256 = $hash }
+        $targets += [pscustomobject]@{ result = $result; approved = $row }
+    }
+    # A copy that is meant to stay must not be removed by the same list.
+    foreach ($target in $targets) {
+        $keep = $target.result.keepPath
+        if (-not $keep) { continue }
+        foreach ($path in $sources) {
+            if (Test-SameOrInside $keep $path) { throw "The kept copy is also listed for removal: $keep" }
+        }
     }
 }
 if ($targets.Count -eq 0) { throw 'There is nothing to process.' }
@@ -509,7 +639,7 @@ $stopped = $false
 foreach ($target in $targets) {
     $result = $target.result
     if ($stopped) { $result.reason = 'run_stopped'; continue }
-    Test-Target $result $target.size $target.time
+    Test-Target $result $target.approved
     if ($CheckOnly -or $result.status -ne 'ready') { continue }
     Invoke-Recycle $result
     if ($result.status -eq 'unverified') { $stopped = $true }
@@ -521,7 +651,7 @@ if ($ReportPath) {
     $csvOptions = @{}
     if ($PSVersionTable.PSVersion.Major -lt 6) { $csvOptions.NoTypeInformation = $true }
     $csv = ($results | Select-Object id, @{ n = 'phase'; e = { 'recycle' } }, source,
-        @{ n = 'destination'; e = { $_.recycledPath } }, size, mtimeUtc, status, reason |
+        @{ n = 'destination'; e = { $_.recycledPath } }, size, mtimeUtc, fileId, keepPath, sha256, status, reason |
         ConvertTo-Csv @csvOptions) -join [Environment]::NewLine
     [IO.File]::WriteAllText($ReportPath, $csv, (New-Object Text.UTF8Encoding $true))
 }
