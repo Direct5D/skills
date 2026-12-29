@@ -75,7 +75,7 @@ OneDrive에 백업되는 바탕화면·문서·사진 폴더도 동기화 폴더
 ## 휴지통 예외와 별도 백업
 
 - 고정 GB 기준을 쓰지 않는다. 원본이 있는 각 볼륨의 현재 사용자 휴지통 설정과 관리 정책, 대상 크기, 저장소의 휴지통 지원 여부를 확인한다. 폴더는 하위 항목까지 고려한다. 휴지통의 최대 크기와 현재 남은 공간을 구분한다. 크기만으로 성공을 보장하지 않는다.
-- 휴지통 단계에는 [Send-ToRecycleBin.ps1](../scripts/Send-ToRecycleBin.ps1)을 사용한다. Windows 10과 Windows PowerShell 5.1에서 파일·폴더의 휴지통 이동과 복원, 한도 초과, 변경·미승인·사용 중인 파일을 확인했다. **OneDrive 파일, Windows 11, PowerShell 7은 아직 확인하지 않았으므로** 해당 환경에서 처음 쓸 때는 동의를 받아 새로 만든 임시 파일로 이동과 복원을 먼저 확인한다. 점검은 `-LiteralPath`로, 실행은 [승인 목록](#승인-목록)으로만 한다.
+- 휴지통 단계에는 [Send-ToRecycleBin.ps1](../scripts/Send-ToRecycleBin.ps1)을 사용한다. Windows 10과 Windows PowerShell 5.1에서 파일·폴더와 동기화된 OneDrive 파일의 휴지통 이동과 복원, 한도 초과, 변경·미승인·사용 중·온라인 전용 파일을 확인했다. **OneDrive 폴더, Windows 11, PowerShell 7은 아직 확인하지 않았으므로** 해당 환경에서 처음 쓸 때는 동의를 받아 새로 만든 임시 파일로 이동과 복원을 먼저 확인한다. 점검은 `-LiteralPath`로, 실행은 [승인 목록](#승인-목록)으로만 한다.
 
   ~~~powershell
   # $skillDir: 이 스킬 폴더, $paths: 후보 경로 배열, $plan: 점검 결과 CSV

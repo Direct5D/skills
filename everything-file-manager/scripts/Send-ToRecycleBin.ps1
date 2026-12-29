@@ -4,9 +4,10 @@
 Sends approved files or folders to the Windows Recycle Bin, or leaves them where they are.
 
 .DESCRIPTION
-Tested on Windows 10 with Windows PowerShell 5.1: recycling and restoring files and
-folders, items over the Recycle Bin limit, changed, unapproved and locked files.
-Synced (OneDrive) items and PowerShell 7 have not been tested on Windows yet.
+Tested on Windows 10 with Windows PowerShell 5.1: recycling and restoring files,
+folders and synced OneDrive files; holding items over the Recycle Bin limit and
+changed, unapproved, locked and online-only files. Synced folders, Windows 11 and
+PowerShell 7 have not been tested on Windows yet.
 
 There are two modes. -CheckOnly inspects paths and changes nothing. -ListPath
 recycles the approved rows of a list, one item at a time. An item is recycled
