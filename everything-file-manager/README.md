@@ -1,17 +1,20 @@
 # Everything 파일 관리
 
-Windows에서 파일을 찾고 정리하는 Codex 스킬입니다. 평소 말하듯 요청하세요. 검색은 바로 진행하고, 파일 변경은 계획을 보여 드린 뒤 확인받습니다. 별도 MCP 서버나 데이터베이스는 필요 없습니다.
+Windows에서 [Everything과 공식 CLI(ES)](https://www.voidtools.com/downloads/)를 이용해 파일을 찾고 정리하는 에이전트 스킬입니다. 파일명과 날짜로 후보를 좁힌 뒤 본문을 확인하거나, 중복 파일을 검증하고 정리 계획을 세울 수 있습니다. **실제 파일 변경은 계획을 보여 드리고 승인받은 뒤에만 진행합니다.**
 
-## 시작하기
+## 에이전트에게 설치 맡기기
 
-1. Windows에서 [Everything과 ES](https://www.voidtools.com/downloads/)를 내려받습니다. Everything 검색 프로그램을 실행하고 원하는 파일이 검색되는지 확인하세요. 공식 CLI 압축 파일에서 `es.exe`를 꺼내 PATH에 있는 폴더에 둡니다.
-2. 스킬 ZIP을 풀어 **everything-file-manager 폴더 전체**를 Windows의 `%USERPROFILE%\.codex\skills\` 아래에 놓습니다. CODEX_HOME을 따로 지정했다면 그 아래의 skills 폴더를 사용합니다. 최종 경로는 `.codex\skills\everything-file-manager\SKILL.md`처럼 폴더가 한 번만 나타나야 합니다.
-3. Windows PowerShell에서 `es.exe -version`, `es.exe -get-everything-version`, `es.exe -n 3 ext:pdf`를 차례로 실행해 봅니다. PDF가 없다면 알고 있는 파일명으로 바꿔 보세요. Codex가 같은 Windows 세션에서 ES를 실행할 수 있어야 합니다.
-4. Codex를 다시 열고 새 대화에서 아래처럼 시작하세요.
+아래 문장을 복사해 사용 중인 에이전트에게 보내세요.
 
-> $everything-file-manager 다운로드 폴더에서 어떤 정리를 할 수 있는지 먼저 설명해 줘.
+> https://github.com/Direct5D/skills 저장소에서 `everything-file-manager` 폴더만 찾아 이 README의 설치 절차를 따라 줘. 내 환경에 맞게 설치하고, 파일을 바꾸지 않는 검색으로 동작을 확인해 줘. 설치 위치와 확인하지 못한 기능도 알려 줘.
 
-> $everything-file-manager 내 문서에서 지난달 수정한 견적서 5개만 찾아줘.
+## 설치를 맡은 에이전트에게
+
+1. **환경 확인** — [SKILL.md](SKILL.md)와 상대 경로로 연결된 문서를 읽을 수 있는지 확인한다. 실제 검색에는 Windows에서 실행 중인 Everything과 통신할 수 있는 `es.exe`가 필요하다. MCP 서버나 별도 DB는 필요 없다.
+2. **설치 위치 선택** — 현재 에이전트의 설정과 설치 범위를 우선한다. 개인용 경로의 예는 [Codex](https://developers.openai.com/codex/skills/)의 `~/.agents/skills/`, [Claude Code](https://code.claude.com/docs/en/skills)의 `~/.claude/skills/`다. 다른 환경에서는 해당 에이전트의 스킬 탐색 경로를 확인한다.
+3. **폴더 설치** — 선택한 경로 바로 아래에 `everything-file-manager/SKILL.md`가 오도록 폴더 전체를 복사한다. 기존 설치가 있다면 로컬 수정 사항을 먼저 비교하고 보존한다. `agents/openai.yaml`은 선택적 UI 정보다. 환경에 맞게 경로나 호출법을 조정해도 [변경 전 승인 절차](references/organize.md)는 유지한다.
+4. **읽기 전용 검증** — 스킬 인식 여부와 ES 연결을 따로 확인한다. Windows PowerShell에서 `es.exe -version`, `es.exe -get-everything-version`을 실행한 뒤 사용자가 허용한 폴더에서 알고 있는 파일 하나를 검색한다. 예를 들어 현재 작업 폴더가 검색 범위라면 `es.exe -path "$PWD" -n 3 README.md`를 사용한다. 결과가 비면 [검색 절차](references/search.md)를 참고해 인덱스 범위와 연결 상태를 점검한다.
+5. **결과 보고** — 설치 위치, 조정한 내용, 검색 성공 여부를 구분해 알린다. Windows에 접근할 수 없거나 ES가 없으면 실행 검증을 보류했다고 밝힌다. 버전별 기능은 [1.5 활용법](references/v15.md)을 참고한다.
 
 ## 무엇을 할 수 있나요?
 
