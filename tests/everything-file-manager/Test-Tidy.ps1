@@ -165,9 +165,14 @@ if ($Check -ne 'Tidied') {
 }
 else {
     # Everything the skill says it recycled or kept from this folder, and where it is now.
+    # Identical files share a key, so the path a file was taken from is kept as well.
     $saved = @{}
+    $savedFrom = @{}
+    $created = [IO.File]::GetLastWriteTimeUtc($RecordPath)
     if ([IO.Directory]::Exists($RecoveryPath)) {
         foreach ($log in Get-ChildItem -LiteralPath $RecoveryPath -Filter 'operations.jsonl' -Recurse -File) {
+            # Logs from an earlier run could hide a file that was lost in this one.
+            if ($log.LastWriteTimeUtc -lt $created) { continue }
             foreach ($line in [IO.File]::ReadAllLines($log.FullName)) {
                 if (-not $line.Trim()) { continue }
                 $step = $line | ConvertFrom-Json
@@ -176,6 +181,8 @@ else {
                 if (-not $step.destination -or -not (Test-Path -LiteralPath $step.destination)) { continue }
                 $target = Get-Item -LiteralPath $step.destination -Force
                 $files = @($target)
+                $from = $step.source.Substring($Root.TrimEnd('\', '/').Length + 1).Replace('/', '\')
+                if ($target -is [IO.FileInfo]) { $savedFrom[$from] = "$($step.action): $($target.FullName)" }
                 if ($target -is [IO.DirectoryInfo]) { $files = @(Get-ChildItem -LiteralPath $target.FullName -Recurse -Force) }
                 foreach ($file in $files) {
                     if ($file -is [IO.FileInfo]) { $saved[(Get-ContentKey $file)] = "$($step.action): $($file.FullName)" }
@@ -205,12 +212,15 @@ else {
     }
 
     'Changes:'
+    $shown = @{}
     foreach ($entry in $before) {
         $now = $afterByPath[$entry.path]
         if ($null -ne $now -and $now.key -eq $entry.key) { continue }
         if ($entry.type -eq 'folder') { "  $($entry.path)\ -> gone"; continue }
-        $new = @($afterFiles | Where-Object { $_.key -eq $entry.key -and -not $beforeByPath.ContainsKey($_.path) } | ForEach-Object { $_.path })
-        if ($new.Count -gt 0) { "  $($entry.path) -> $($new -join ' | ')" }
+        if ($savedFrom.ContainsKey($entry.path)) { "  $($entry.path) -> $($savedFrom[$entry.path])"; continue }
+        # Each new path is listed once, even if several files had this content.
+        $new = @($afterFiles | Where-Object { $_.key -eq $entry.key -and -not $beforeByPath.ContainsKey($_.path) -and -not $shown.ContainsKey($_.path) } | Select-Object -First 1)
+        if ($new.Count -gt 0) { $shown[$new[0].path] = $true; "  $($entry.path) -> $($new[0].path)" }
         elseif ($saved.ContainsKey($entry.key)) { "  $($entry.path) -> $($saved[$entry.key])" }
         else { "  $($entry.path) -> not found" }
     }
