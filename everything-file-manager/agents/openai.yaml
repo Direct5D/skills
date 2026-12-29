@@ -1,0 +1,4 @@
+interface:
+  display_name: "Everything 파일 관리"
+  short_description: "Windows에서 파일을 빠르게 찾고 정리 계획을 확인한 뒤 실행합니다"
+  default_prompt: "$everything-file-manager로 다운로드 폴더를 분석하고 정리 계획을 보여 주세요."
