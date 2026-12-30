@@ -7,7 +7,8 @@ Sends approved files or folders to the Windows Recycle Bin, or leaves them where
 Tested on Windows 10 with Windows PowerShell 5.1: recycling and restoring files,
 folders and synced OneDrive files; holding items over the Recycle Bin limit and
 changed, unapproved, locked and online-only files. Synced folders, Windows 11 and
-PowerShell 7 have not been tested on Windows yet.
+PowerShell 7 have not been tested on Windows yet, and neither have the reasonType,
+real path and link checks (see tests/everything-file-manager/Test-Recycle.ps1).
 
 There are two modes. -CheckOnly inspects paths and changes nothing. -ListPath
 recycles the approved rows of a list, one item at a time. An item is recycled
@@ -17,7 +18,8 @@ deletion.
 
 Status values:
   ready       passed the checks; the Shell can still refuse it later
-  recycled    confirmed in the Recycle Bin
+  recycled    confirmed in the Recycle Bin; the reason restore_info_incomplete means
+              it is there, but could not be identified well enough to restore it later
   held        not touched
   failed      still in place
   unverified  gone, but not confirmed in the Recycle Bin; the run stops
@@ -31,9 +33,13 @@ Paths to inspect. Only valid with -CheckOnly.
 .PARAMETER ListPath
 UTF-8 CSV of approved items. Only rows with phase "recycle" and status
 "approved" are processed. These need id, source, size, mtimeUtc and fileId, as
-written by -CheckOnly -ReportPath. When another copy justifies the removal (a
-duplicate, or the source of a move to another volume), keepPath and sha256 are
-needed too, and both files must still have that hash.
+written by -CheckOnly -ReportPath, and a reasonType:
+  delete             the user asked for or agreed to this removal
+  duplicate          needs keepPath and sha256; both files must still have that hash
+  empty_folder       the folder must have nothing in it, hidden items included
+  cross_volume_move  the source of a verified copy; needs keepPath, and sha256 for a
+                     file. A folder must match keepPath in item count and total size
+The run stops before touching anything if a reasonType or a value it needs is missing.
 
 .PARAMETER ListSha256
 SHA-256 of the approved list. The run stops if the list has changed.
@@ -262,6 +268,25 @@ namespace EverythingFileManager
             }
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
+
+        // Where the item really is, with junctions, links and substituted drives in
+        // its parent folders resolved, or null. The item itself is not followed.
+        public static string GetRealPath(string path)
+        {
+            using (SafeFileHandle handle = OpenForAttributes(path))
+            {
+                if (handle.IsInvalid) return null;
+                StringBuilder buffer = new StringBuilder(32768);
+                uint length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
+                if (length == 0 || length >= buffer.Capacity) return null;
+                string real = buffer.ToString();
+                if (real.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + real.Substring(8);
+                return real.StartsWith(@"\\?\", StringComparison.Ordinal) ? real.Substring(4) : real;
+            }
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         struct AttributeTagInfo
         {
@@ -422,11 +447,21 @@ function Get-ReparseKind([IO.FileSystemInfo]$Item) {
     return 'link'
 }
 
-# Size and latest write time of a file or a whole folder. Links are not followed,
-# but synced folders are. Throws if anything is unreadable or online-only.
+# Says why a path is not the item's real location, or returns ''. A link in a parent
+# folder could lead into a protected folder, or make one file look like two.
+function Get-PathProblem([string]$Path) {
+    $real = [EverythingFileManager.Recycler]::GetRealPath($Path)
+    if (-not $real) { return 'real_path_unreadable' }
+    if (-not $real.Equals($Path, [StringComparison]::OrdinalIgnoreCase)) { return "not_the_real_path:$real" }
+    return ''
+}
+
+# Size, latest write time and number of items inside, for a file or a whole folder.
+# Links are counted but not followed; synced folders are followed. Throws if anything is unreadable or online-only.
 function Get-ItemState([IO.FileSystemInfo]$Item) {
     $Item.Refresh()
     [long]$size = 0
+    $count = 0
     $latest = $Item.LastWriteTimeUtc
     if ($Item -is [IO.FileInfo]) { $size = $Item.Length }
     else {
@@ -434,6 +469,7 @@ function Get-ItemState([IO.FileSystemInfo]$Item) {
         $pending.Push($Item)
         while ($pending.Count -gt 0) {
             foreach ($entry in $pending.Pop().GetFileSystemInfos()) {
+                $count++
                 if ($entry.LastWriteTimeUtc -gt $latest) { $latest = $entry.LastWriteTimeUtc }
                 if ((Get-ReparseKind $entry) -eq 'link') { continue }
                 if (Test-OnlineOnly $entry) { throw 'contains_online_only_items' }
@@ -441,7 +477,7 @@ function Get-ItemState([IO.FileSystemInfo]$Item) {
             }
         }
     }
-    return [pscustomobject]@{ size = $size; mtimeUtc = $latest.ToString('o') }
+    return [pscustomobject]@{ size = $size; mtimeUtc = $latest.ToString('o'); count = $count }
 }
 
 # WholeTree folders are protected with everything inside them. FolderOnly
@@ -457,17 +493,39 @@ function Test-Protected([string]$Path, [string[]]$WholeTree, [string[]]$FolderOn
     return $false
 }
 
+# Checks that apply to a kept file and a kept folder alike.
+function Test-KeptItem([IO.FileSystemInfo]$Keep, [string]$KeepPath, [string]$FileId) {
+    if ($Keep.FullName -ne $KeepPath) { return 'kept_copy_path_not_normalized' }
+    if (-not $Keep.Exists) { return 'kept_copy_missing' }
+    # A link has its own file ID but the target's content, so it would pass as a copy.
+    if ((Get-ReparseKind $Keep) -eq 'link') { return 'kept_copy_is_link' }
+    $problem = Get-PathProblem $KeepPath
+    if ($problem) { return "kept_copy_$problem" }
+    if (Test-OnlineOnly $Keep) { return 'kept_copy_online_only' }
+    $keepId = [EverythingFileManager.Recycler]::GetFileId($KeepPath)
+    if (-not $keepId) { return 'kept_copy_id_unreadable' }
+    if ($keepId -eq $FileId) { return 'same_file_as_kept_copy' }
+    return ''
+}
+
+# A folder has no single hash. The caller verifies the files inside; this catches a
+# copy that is missing, incomplete or changed since then.
+function Test-KeptFolder([string]$KeepPath, [string]$FileId, $State) {
+    $keep = New-Object IO.DirectoryInfo $KeepPath
+    $problem = Test-KeptItem $keep $KeepPath $FileId
+    if ($problem) { return $problem }
+    try { $keepState = Get-ItemState $keep } catch { return 'kept_copy_unreadable' }
+    if ($keepState.count -ne $State.count -or $keepState.size -ne $State.size) { return 'kept_copy_differs' }
+    return ''
+}
+
 # Confirms that the kept copy is a different file and that both have the approved hash.
 function Test-KeptCopy([string]$Path, [string]$KeepPath, [string]$Sha256, [string]$FileId) {
     if (-not $Sha256) { return 'hash_missing' }
     if (-not [IO.File]::Exists($Path)) { return 'hash_needs_a_file' }
     if ($KeepPath) {
-        if ([IO.Path]::GetFullPath($KeepPath) -ne $KeepPath) { return 'kept_copy_path_not_normalized' }
-        if (-not [IO.File]::Exists($KeepPath)) { return 'kept_copy_missing' }
-        if (Test-OnlineOnly (New-Object IO.FileInfo $KeepPath)) { return 'kept_copy_online_only' }
-        $keepId = [EverythingFileManager.Recycler]::GetFileId($KeepPath)
-        if (-not $keepId) { return 'kept_copy_id_unreadable' }
-        if ($keepId -eq $FileId) { return 'same_file_as_kept_copy' }
+        $problem = Test-KeptItem (New-Object IO.FileInfo $KeepPath) $KeepPath $FileId
+        if ($problem) { return $problem }
     }
     try {
         if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) { return 'content_changed' }
@@ -478,7 +536,7 @@ function Test-KeptCopy([string]$Path, [string]$KeepPath, [string]$Sha256, [strin
 
 function New-TargetResult([string]$Id, [string]$Path) {
     return [pscustomobject]@{
-        id = $Id; source = $Path; type = $null; size = $null; mtimeUtc = $null
+        id = $Id; reasonType = $null; source = $Path; type = $null; size = $null; mtimeUtc = $null
         fileId = $null; keepPath = $null; sha256 = $null
         status = 'held'; reason = $null; recycledPath = $null
     }
@@ -501,6 +559,8 @@ function Test-Target($Result, $Approved) {
     elseif ([IO.Directory]::Exists($path)) { $info = New-Object IO.DirectoryInfo $path; $Result.type = 'folder' }
     else { $Result.reason = 'not_found'; return }
     if ((Get-ReparseKind $info) -eq 'link') { $Result.reason = 'link'; return }
+    $problem = Get-PathProblem $path
+    if ($problem) { $Result.reason = $problem; return }
     if (Test-OnlineOnly $info) { $Result.reason = 'online_only'; return }
 
     try { $state = Get-ItemState $info } catch {
@@ -518,6 +578,10 @@ function Test-Target($Result, $Approved) {
             $expected = Get-RowValue $Approved $name
             if (-not $expected) { $Result.reason = "approved_${name}_missing"; return }
             if ($expected -ne [string]$Result.$name) { $Result.reason = "${name}_changed"; return }
+        }
+        if ($Result.reasonType -eq 'empty_folder') {
+            if ($Result.type -ne 'folder') { $Result.reason = 'not_a_folder'; return }
+            if ($state.count -ne 0) { $Result.reason = 'folder_not_empty'; return }
         }
     }
 
@@ -549,7 +613,11 @@ function Test-Target($Result, $Approved) {
     if ($Result.size -ge $limit) { $Result.reason = 'exceeds_recycle_bin_limit'; return }
 
     # Hashing can take a while, so it comes last and the item is compared once more.
-    if ($Result.keepPath -or $Result.sha256) {
+    if ($Result.reasonType -eq 'cross_volume_move' -and $Result.type -eq 'folder') {
+        $problem = Test-KeptFolder $Result.keepPath $Result.fileId $state
+        if ($problem) { $Result.reason = $problem; return }
+    }
+    elseif ($Result.keepPath -or $Result.sha256) {
         $problem = Test-KeptCopy $path $Result.keepPath $Result.sha256 $Result.fileId
         if ($problem) { $Result.reason = $problem; return }
         try { $state = Get-ItemState $info } catch { $Result.reason = 'state_unreadable'; return }
@@ -565,7 +633,7 @@ function Write-OperationLog($Result, [string]$StepId, [string]$Status, [string]$
     if ($Status -ne 'planned') { $after = [ordered]@{ recycledPath = $Result.recycledPath; fileId = $RecycledId } }
     $entry = [ordered]@{
         id = $Result.id; stepId = $StepId; phase = 'recycle'
-        timeUtc = [DateTime]::UtcNow.ToString('o'); action = 'recycle'
+        timeUtc = [DateTime]::UtcNow.ToString('o'); action = 'recycle'; reasonType = $Result.reasonType
         source = $Result.source; destination = $Result.recycledPath; backup = $null
         before = [ordered]@{
             type = $Result.type; size = $Result.size; mtimeUtc = $Result.mtimeUtc
@@ -609,6 +677,9 @@ function Invoke-Recycle($Result) {
     if ($Result.recycledPath) {
         try { $recycledId = [EverythingFileManager.Recycler]::GetFileId($Result.recycledPath) } catch { $recycledId = $null }
     }
+    # Undo needs both the new path and the ID. Without them the item can only be
+    # restored by hand from the Recycle Bin window.
+    if ($Result.status -eq 'recycled' -and -not $recycledId) { $Result.reason = 'restore_info_incomplete' }
     Write-OperationLog $Result $stepId $logStatus $Result.reason $recycledId
 }
 
@@ -658,12 +729,16 @@ if ($CheckOnly) {
     # The current operation's records and the list itself must survive the run.
     $protectedTrees += [IO.Path]::GetDirectoryName($OperationLog)
     $protectedFolders += $ListPath
-    if ((Get-FileHash -LiteralPath $ListPath -Algorithm SHA256).Hash -ne $ListSha256) {
-        throw 'The list has changed since it was approved.'
-    }
+    # Read once, so that the rows used below are the ones that were hashed.
+    $listBytes = [IO.File]::ReadAllBytes($ListPath)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $listHash = [BitConverter]::ToString($sha.ComputeHash($listBytes)).Replace('-', '') } finally { $sha.Dispose() }
+    if ($listHash -ne $ListSha256) { throw 'The list has changed since it was approved.' }
+    $reader = New-Object IO.StreamReader (New-Object IO.MemoryStream (, $listBytes)), ([Text.Encoding]::UTF8)
+    try { $listText = $reader.ReadToEnd() } finally { $reader.Dispose() }
     $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $sources = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($row in @(Import-Csv -LiteralPath $ListPath -Encoding UTF8)) {
+    foreach ($row in @($listText | ConvertFrom-Csv)) {
         if ((Get-RowValue $row 'phase') -ne 'recycle' -or (Get-RowValue $row 'status') -ne 'approved') { $ignored++; continue }
         $id = Get-RowValue $row 'id'
         $path = Get-RowValue $row 'source'
@@ -672,8 +747,14 @@ if ($CheckOnly) {
         $result = New-TargetResult $id $path
         $keep = Get-RowValue $row 'keepPath'
         $hash = Get-RowValue $row 'sha256'
-        if ($keep) { $result.keepPath = $keep }
+        if ($keep) { $result.keepPath = $keep.TrimEnd('\') }
         if ($hash) { $result.sha256 = $hash }
+        $result.reasonType = Get-RowValue $row 'reasonType'
+        if ('delete', 'duplicate', 'empty_folder', 'cross_volume_move' -cnotcontains $result.reasonType) {
+            throw "Missing or unknown reasonType in the list: $id"
+        }
+        if ($result.reasonType -eq 'duplicate' -and (-not $keep -or -not $hash)) { throw "A duplicate needs keepPath and sha256: $id" }
+        if ($result.reasonType -eq 'cross_volume_move' -and -not $keep) { throw "A moved item needs keepPath: $id" }
         $targets += [pscustomobject]@{ result = $result; approved = $row }
     }
     # A copy that is meant to stay must not be removed by the same list.
@@ -688,6 +769,10 @@ if ($CheckOnly) {
 if ($targets.Count -eq 0) { throw 'There is nothing to process.' }
 
 if (-not ('EverythingFileManager.Recycler' -as [type])) { Add-Type -TypeDefinition $source }
+
+# A protected folder may itself be reached through a link, so its real path counts too.
+$protectedTrees += @($protectedTrees | Where-Object { $_ } | ForEach-Object { [EverythingFileManager.Recycler]::GetRealPath($_) })
+$protectedFolders += @($protectedFolders | Where-Object { $_ } | ForEach-Object { [EverythingFileManager.Recycler]::GetRealPath($_) })
 
 $stopped = $false
 foreach ($target in $targets) {
@@ -704,7 +789,7 @@ if ($ReportPath) {
     # Windows PowerShell adds a type header unless told not to; PowerShell 7 warns about the switch.
     $csvOptions = @{}
     if ($PSVersionTable.PSVersion.Major -lt 6) { $csvOptions.NoTypeInformation = $true }
-    $csv = ($results | Select-Object id, @{ n = 'phase'; e = { 'recycle' } }, source,
+    $csv = ($results | Select-Object id, @{ n = 'phase'; e = { 'recycle' } }, reasonType, source,
         @{ n = 'destination'; e = { $_.recycledPath } }, size, mtimeUtc, fileId, keepPath, sha256, status, reason |
         ConvertTo-Csv @csvOptions) -join [Environment]::NewLine
     [IO.File]::WriteAllText($ReportPath, $csv, (New-Object Text.UTF8Encoding $true))
@@ -719,8 +804,11 @@ foreach ($status in 'ready', 'recycled', 'held', 'failed', 'unverified') {
     if ($group.Count -gt 0) { $summary[$status] = [ordered]@{ count = $group.Count; bytes = $bytes } }
 }
 $attention = @($results | Where-Object { 'held', 'failed', 'unverified' -contains $_.status })
-$summary.attention = @($attention | Select-Object -First 20 source, size, status, reason)
-$summary.attentionOmitted = [Math]::Max(0, $attention.Count - 20)
+$unrestorable = @($results | Where-Object { $_.reason -eq 'restore_info_incomplete' })
+if ($unrestorable.Count -gt 0) { $summary.restoreUnverified = $unrestorable.Count }
+$notable = @($attention + $unrestorable)
+$summary.attention = @($notable | Select-Object -First 20 source, size, status, reason)
+$summary.attentionOmitted = [Math]::Max(0, $notable.Count - 20)
 try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { Write-Verbose 'Console encoding was left unchanged.' }
 $summary | ConvertTo-Json -Depth 5
 
