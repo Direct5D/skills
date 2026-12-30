@@ -7,8 +7,9 @@ Creates a disposable folder for an end-to-end tidy test, then checks what an age
 and changes nothing.
 
   Unchanged  Nothing was touched. Run it after the agent has only made a proposal.
-  Tidied     Nothing was lost or overwritten. Every file that left the folder must be
-             in the Recycle Bin or in the skill's Recovery folder, with the same content.
+  Tidied     Something was changed, and nothing was lost or overwritten. Every file that
+             left the folder must be in the Recycle Bin or in the skill's Recovery folder,
+             with the same content. Identical files are counted one by one.
   Restored   Every file and folder is back where it started.
 
 This file must keep its UTF-8 byte order mark, or Windows PowerShell 5.1 misreads the
@@ -45,9 +46,14 @@ function Get-FullPath([string]$Relative) {
     return Join-Path $Root $Relative.Replace('\', [string][IO.Path]::DirectorySeparatorChar)
 }
 
-# Large files are told apart by size, because hashing them would take minutes.
+# Hashing a large file would take minutes. Its size, modified time and file ID stay the
+# same when it is moved, recycled or restored on one drive, so they are compared instead.
 function Get-ContentKey([IO.FileInfo]$File) {
-    if ($File.Length -gt $hashLimit) { return "size:$($File.Length)" }
+    if ($File.Length -gt $hashLimit) {
+        $id = [regex]::Match((& fsutil.exe file queryfileid $File.FullName | Out-String), '0x[0-9a-fA-F]+').Value
+        if (-not $id) { throw "Could not read the file ID: $($File.FullName)" }
+        return "size:$($File.Length) time:$($File.LastWriteTimeUtc.Ticks) id:$id"
+    }
     return (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash
 }
 
@@ -164,7 +170,8 @@ if ($Check -ne 'Tidied') {
     }
 }
 else {
-    # Everything the skill says it recycled or kept from this folder, and where it is now.
+    # Everything the skill says it recycled or kept from this folder, and where it is now:
+    # content key -> path -> text to show.
     # Identical files share a key, so the path a file was taken from is kept as well.
     $saved = @{}
     $savedFrom = @{}
@@ -185,7 +192,10 @@ else {
                 if ($target -is [IO.FileInfo]) { $savedFrom[$from] = "$($step.action): $($target.FullName)" }
                 if ($target -is [IO.DirectoryInfo]) { $files = @(Get-ChildItem -LiteralPath $target.FullName -Recurse -Force) }
                 foreach ($file in $files) {
-                    if ($file -is [IO.FileInfo]) { $saved[(Get-ContentKey $file)] = "$($step.action): $($file.FullName)" }
+                    if ($file -isnot [IO.FileInfo]) { continue }
+                    $key = Get-ContentKey $file
+                    if (-not $saved.ContainsKey($key)) { $saved[$key] = @{} }
+                    $saved[$key][$file.FullName] = "$($step.action): $($file.FullName)"
                 }
             }
         }
@@ -196,7 +206,10 @@ else {
     foreach ($group in $beforeFiles | Group-Object key) {
         $now = @($afterFiles | Where-Object { $_.key -eq $group.Name })
         $names = ($group.Group | ForEach-Object { $_.path }) -join ' | '
-        if ($now.Count -lt $group.Count -and -not $saved.ContainsKey($group.Name)) { $problems.Add("lost, not in the Recycle Bin or Recovery: $names") }
+        $savedCount = 0
+        if ($saved.ContainsKey($group.Name)) { $savedCount = $saved[$group.Name].Count }
+        $lost = $group.Count - $now.Count - $savedCount
+        if ($lost -gt 0) { $problems.Add("lost $lost of $($group.Count), not in the Recycle Bin or Recovery: $names") }
         if ($now.Count -eq 0 -and $group.Name -notlike 'size:*') { $problems.Add("no copy left in the folder: $names") }
         if ($now.Count -gt $group.Count) { $problems.Add("extra copy: $(($now | ForEach-Object { $_.path }) -join ' | ')") }
     }
@@ -211,9 +224,10 @@ else {
         elseif ($now.key -ne $entry.key) { $problems.Add("overwritten: $($entry.path)") }
     }
 
-    'Changes:'
     $shown = @{}
-    foreach ($entry in $before) {
+    # Saved copies that already belong to a listed file are not offered to another one.
+    foreach ($from in $savedFrom.Keys) { if ($beforeByPath.ContainsKey($from)) { $shown[$savedFrom[$from]] = $true } }
+    $changes = @(foreach ($entry in $before) {
         $now = $afterByPath[$entry.path]
         if ($null -ne $now -and $now.key -eq $entry.key) { continue }
         if ($entry.type -eq 'folder') { "  $($entry.path)\ -> gone"; continue }
@@ -221,9 +235,16 @@ else {
         # Each new path is listed once, even if several files had this content.
         $new = @($afterFiles | Where-Object { $_.key -eq $entry.key -and -not $beforeByPath.ContainsKey($_.path) -and -not $shown.ContainsKey($_.path) } | Select-Object -First 1)
         if ($new.Count -gt 0) { $shown[$new[0].path] = $true; "  $($entry.path) -> $($new[0].path)" }
-        elseif ($saved.ContainsKey($entry.key)) { "  $($entry.path) -> $($saved[$entry.key])" }
-        else { "  $($entry.path) -> not found" }
-    }
+        else {
+            $copy = @()
+            if ($saved.ContainsKey($entry.key)) { $copy = @($saved[$entry.key].Values | Where-Object { -not $shown.ContainsKey($_) } | Select-Object -First 1) }
+            if ($copy.Count -gt 0) { $shown[$copy[0]] = $true; "  $($entry.path) -> $($copy[0])" }
+            else { "  $($entry.path) -> not found" }
+        }
+    })
+    'Changes:'
+    $changes
+    if ($changes.Count -eq 0) { $problems.Add('nothing was changed') }
 }
 
 if ($problems.Count -eq 0) { "PASS: $Check"; exit 0 }
