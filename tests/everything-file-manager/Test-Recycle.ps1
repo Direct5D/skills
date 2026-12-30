@@ -11,12 +11,14 @@ end up in the Recycle Bin. No agent is needed.
 #>
 [CmdletBinding()]
 param(
-    [string]$Script = (Join-Path $PSScriptRoot '..\..\everything-file-manager\scripts\Send-ToRecycleBin.ps1'),
+    [string]$Script,
     [string]$Parent = (Join-Path $env:LOCALAPPDATA 'Temp')
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+# Not a parameter default: there, powershell.exe -File leaves $PSScriptRoot empty.
+if (-not $Script) { $Script = Join-Path $PSScriptRoot '..\..\everything-file-manager\scripts\Send-ToRecycleBin.ps1' }
 $Script = (Resolve-Path -LiteralPath $Script).ProviderPath
 $root = Join-Path $Parent ('efm-recycle-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $records = Join-Path $root 'records'
@@ -110,7 +112,7 @@ if (Test-Path -LiteralPath $link) {
     Assert-Result 'kept file is a symbolic link to the original' (Invoke-Approved (Get-Approved $path 'duplicate' $link $hash)) 'held:kept_copy_is_link' $path
     [IO.File]::Delete($link)
 }
-else { $script:skipped++; 'SKIP  kept file is a symbolic link (turn on Developer Mode or run as administrator)' }
+else { $script:skipped++; 'SKIP  kept file is a symbolic link to the original (turn on Developer Mode or run as administrator)' }
 
 $path = Add-File 'real\inside.txt'
 $junction = Add-Link 'junction' 'real' '/J'
@@ -150,6 +152,11 @@ $keep = Add-Folder 'album-copy'
 [void](Add-File 'album-copy\1.txt')
 Assert-Result 'moved folder without keepPath' (Invoke-Approved (Get-Approved $path 'cross_volume_move')) 'stopped: A moved item needs*' $path
 Assert-Result 'moved folder with an incomplete copy' (Invoke-Approved (Get-Approved $path 'cross_volume_move' $keep)) 'held:kept_copy_differs' $path
+# Junctions need no special rights, and go through the same link check as a kept file.
+$junction = Add-Link 'album-link' 'album' '/J'
+Assert-Result 'kept folder is a junction to the original' (Invoke-Approved (Get-Approved $path 'cross_volume_move' $junction)) 'held:kept_copy_is_link' $path
+Assert-Result 'the item itself is a junction' (Invoke-Approved (Get-Approved $junction 'delete')) 'held:link' $junction
+[IO.Directory]::Delete($junction)
 [void](Add-File 'album-copy\2.txt')
 Assert-Result 'moved folder with a complete copy' (Invoke-Approved (Get-Approved $path 'cross_volume_move' $keep)) 'recycled' $path
 
